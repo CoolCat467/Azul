@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-# Copyright (C) 2023  CoolCat467
+# Copyright (C) 2023-2026  CoolCat467
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -22,24 +22,40 @@ from __future__ import annotations
 __title__ = "Client Sprite"
 __author__ = "CoolCat467"
 __license__ = "GNU General Public License Version 3"
-__version__ = "0.0.0"
 
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, TypedDict, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    NamedTuple,
+    Self,
+    TypedDict,
+    cast,
+)
+from weakref import WeakKeyDictionary
 
 import trio
 from libcomponent.component import Component, ComponentManager, Event
+from mypy_extensions import mypyc_attr, trait
 from pygame.color import Color
 from pygame.event import Event as PygameEvent, event_name
 from pygame.mask import Mask, from_surface as mask_from_surface
-from pygame.rect import Rect
-from pygame.sprite import LayeredDirty, LayeredUpdates, WeakDirtySprite
+from pygame.rect import FRect, Rect
+from pygame.sprite import (
+    AbstractGroup,
+    DirtySprite,
+    LayeredDirty,
+    LayeredUpdates,
+    Sprite as PygameSprite,
+)
 from pygame.surface import Surface
+from typing_extensions import override
 
 from azul.statemachine import AsyncStateMachine
 from azul.vector import Vector2
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable, Iterator, Mapping
 
 
 class TickEventData(NamedTuple):
@@ -70,10 +86,38 @@ class PygameMouseMotion(PygameMouseEventData):
     buttons: tuple[int, int, int]
 
 
+@mypyc_attr(native_class=False)
+class WeakSprite(PygameSprite):
+    """A subclass of Sprite that references its Groups weakly.
+
+    This means that any group this belongs to that is not referenced
+    anywhere else is garbage collected automatically.
+    """
+
+    # __slots__ = ()
+
+    def __init__(self, *groups: AbstractGroup[Self]) -> None:
+        """Initialize weak sprite."""
+        super().__init__(*groups)
+        self.__dict__["_Sprite__g"] = WeakKeyDictionary(
+            self.__dict__["_Sprite__g"],
+        )
+
+
+class WeakDirtySprite(WeakSprite, DirtySprite):
+    """A subclass of WeakSprite and DirtySprite.
+
+    Combines the benefits of both classes.
+    """
+
+    # __slots__ = ()
+
+
+@trait
 class Sprite(ComponentManager, WeakDirtySprite):
     """Client sprite component."""
 
-    __slots__ = ("__image", "mask", "rect", "update_location_on_resize")
+    __slots__ = ("__image", "__rect", "mask", "update_location_on_resize")
 
     def __init__(self, name: object) -> None:
         """Initialize with name."""
@@ -81,15 +125,30 @@ class Sprite(ComponentManager, WeakDirtySprite):
         WeakDirtySprite.__init__(self)
 
         self.__image: Surface | None = None
+        self.__rect: Rect = Rect(0, 0, 0, 0)
+        self.dirty = 0
         self.visible = False
         self.mask: Mask | None = None
         self.rect: Rect = Rect(0, 0, 0, 0)
 
         self.update_location_on_resize = False
 
+    @property  # type: ignore[mutable-override]
+    @override
+    def rect(self) -> Rect:
+        """Rect representing area on screen."""
+        return self.__rect
+
+    @rect.setter
+    def rect(self, value: Rect) -> None:
+        """Update rect to new object."""
+        assert self.__rect is not None
+        self.__rect = value
+
     def __repr__(self) -> str:
         """Return representation of self."""
-        return f"<{self.__class__.__name__} Sprite {self.list_components()}>"
+        super_repr = WeakDirtySprite.__repr__(self)[:-1]
+        return f"{super_repr} {self.list_components()}>"
 
     def __get_location(self) -> Vector2:
         """Return rect center as new Vector2."""
@@ -162,6 +221,9 @@ class ImageComponent(ComponentManager):
     Requires Component:
         Sprite
 
+    Uses Events:
+        tick: Event[TickEventData]
+
     Attributes
     ----------
         mask_threshold: Threshold value used in pygame.mask.from_surface
@@ -172,7 +234,7 @@ class ImageComponent(ComponentManager):
 
     def __init__(self) -> None:
         """Initialize image component."""
-        super().__init__("image")
+        super().__init__("image", "image")
 
         self.__surfaces: dict[int | str, Surface | int | str] = {}
         self.__masks: dict[int | str, Mask | int | str] = {}
@@ -219,7 +281,10 @@ class ImageComponent(ComponentManager):
             mask = surface
         self.add_image_and_mask(identifier, surface, mask)
 
-    def add_images(self, images: dict[int | str, Surface | int | str]) -> None:
+    def add_images(
+        self,
+        images: Mapping[int | str, Surface | int | str],
+    ) -> None:
         """Add images to internal database."""
         for ident, surf in images.items():
             self.add_image(ident, surf)
@@ -258,14 +323,16 @@ class ImageComponent(ComponentManager):
 
     def set_image(self, identifier: int | str) -> None:
         """Set sprite component's image by identifier."""
-        outline = cast("OutlineComponent", self.get_component("outline"))
+        outline = self.get_component("outline")
+        assert isinstance(outline, OutlineComponent)
         if outline.active and outline.mod not in str(identifier):
             identifier = outline.get_outline(identifier)
 
         if identifier == self.set_surface:
             return
 
-        sprite = cast("Sprite", self.manager.get_component("sprite"))
+        sprite = self.manager.get_component("sprite")
+        assert isinstance(sprite, Sprite)
         sprite.image = self.get_image(identifier)
         sprite.mask = self.get_mask(identifier)
 
@@ -275,7 +342,7 @@ class ImageComponent(ComponentManager):
 class OutlineComponent(Component):
     """Add outline to sprite.
 
-    Requires Manager:
+    Requires Component:
         ImageComponent
 
     Attributes
@@ -304,22 +371,24 @@ class OutlineComponent(Component):
 
     def set_color(self, color: Color | None) -> None:
         """Set color. If None, disable, otherwise enable."""
-        manager = cast("ImageComponent", self.manager)
+        image = self.get_component("image")
+        assert isinstance(image, ImageComponent)
+
         prev = self.active
         self.__active = color is not None
         if color is None:
             if prev:
-                search = str(manager.set_surface).split(self.mod)[0]
-                for term in manager.list_images():
+                search = str(image.set_surface).split(self.mod)[0]
+                for term in image.list_images():
                     if term == search or str(term) == search:
                         break
                 else:
                     return
-                manager.set_image(term)
+                image.set_image(term)
             return
         self.__color = color
-        assert manager.set_surface is not None
-        manager.set_image(manager.set_surface)
+        assert image.set_surface is not None
+        image.set_image(image.set_surface)
 
     def get_outline_descriptor(self, identifier: str | int) -> str:
         """Return outlined identifier for given original identifier."""
@@ -328,13 +397,14 @@ class OutlineComponent(Component):
 
     def save_outline(self, identifier: str | int) -> None:
         """Save outlined version of given identifier image."""
-        manager = cast("ImageComponent", self.manager)
+        image = self.get_component("image")
+        assert isinstance(image, ImageComponent)
 
         outlined = self.get_outline_descriptor(identifier)
-        if manager.image_exists(outlined):
+        if image.image_exists(outlined):
             return
 
-        surface = manager.get_image(identifier)
+        surface = image.get_image(identifier)
 
         w, h = surface.get_size()
 
@@ -351,14 +421,14 @@ class OutlineComponent(Component):
         surf.fill(Color(0, 0, 0, 0))
 
         surf.lock()
-        for ox, oy in manager.get_mask(identifier).outline():
+        for ox, oy in image.get_mask(identifier).outline():
             for x in range(diameter + 1):
                 for y in range(diameter + 1):
                     surf.set_at((ox + x, oy + y), self.__color)
         surf.unlock()
         surf.blit(surface, (radius, radius))
 
-        manager.add_image(outlined, surf)
+        image.add_image(outlined, surf)
 
     def get_outline(self, identifier: str | int) -> str:
         """Return saved outline effect identifier."""
@@ -381,23 +451,27 @@ class OutlineComponent(Component):
         color: Color | tuple[int, int, int],
     ) -> None:
         """Precalculate all images outlined."""
-        manager = cast("ImageComponent", self.manager)
+        image_component = self.get_component("image")
+        assert isinstance(image_component, ImageComponent)
 
-        for image in manager.list_images():
+        for image in image_component.list_images():
             self.precalculate_outline(image, color)
 
 
 class AnimationComponent(Component):
     """Allows sprite texture to be animated.
 
-    Requires Manager:
+    Requires Component:
         ImageComponent
+
+    Uses Events:
+        tick: Event[TickEventData]
 
     self.controller is an Iterator that yields
     either None or the name of a state in self.states
 
     update_every is float of how many seconds controller
-    should be queried after. If zero, every tick.
+    should be queried after. If zero, every tick event.
     """
 
     __slots__ = ("controller", "update_every", "update_mod")
@@ -406,18 +480,17 @@ class AnimationComponent(Component):
         """Initialize with changing image to same image every second."""
         super().__init__("animation")
 
-        def default() -> Iterator[int | str | None]:
-            manager = cast("ImageComponent", self.manager)
-            while True:
-                yield manager.set_surface
-
-        self.controller: Iterator[int | str | None] = default()
+        self.controller: Iterator[int | str | None] | None = None
 
         self.update_every: float = 1.0
         self.update_mod: float = 0.0
 
     def fetch_controller_new_state(self) -> int | str | None:
         """Ask controller for new state."""
+        if self.controller is None:
+            image = self.get_component("image")
+            assert isinstance(image, ImageComponent)
+            return image.set_surface
         return next(self.controller)
 
     async def tick(self, tick_event: Event[TickEventData]) -> None:
@@ -436,8 +509,9 @@ class AnimationComponent(Component):
             for _ in range(int(updates)):
                 new = self.fetch_controller_new_state()
         if new is not None:
-            manager = cast("ImageComponent", self.manager)
-            manager.set_image(new)
+            image = self.get_component("image")
+            assert isinstance(image, ImageComponent)
+            image.set_image(new)
 
     def bind_handlers(self) -> None:
         """Bind tick handler."""
@@ -475,7 +549,8 @@ class MovementComponent(Component):
 
     def point_toward(self, position: Iterable[int | float]) -> None:
         """Change self.heading to point toward a given position."""
-        sprite = cast("Sprite", self.get_component("sprite"))
+        sprite = self.get_component("sprite")
+        assert isinstance(sprite, Sprite)
         self.heading = Vector2.from_points(
             sprite.location,
             position,
@@ -483,9 +558,10 @@ class MovementComponent(Component):
 
     def move_heading_distance(self, distance: float) -> None:
         """Move distance in heading direction."""
-        sprite = cast("Sprite", self.get_component("sprite"))
+        sprite = self.get_component("sprite")
+        assert isinstance(sprite, Sprite)
         change = self.heading * distance
-        if change:
+        if change.dot(change) > 0:
             sprite.location += change
             sprite.dirty = 1
 
@@ -573,13 +649,13 @@ class TargetingComponent(Component):
         travel_distance = movement.speed * time_passed
 
         if travel_distance > 0:
+            dest_magnitude = to_destination.magnitude()
             if travel_distance > dest_magnitude:
                 sprite.location = self.destination
             else:
-                # Fix imprecision
-                self.update_heading()
-                if travel_distance > 0:
-                    movement.move_heading_distance(travel_distance)
+                movement.move_heading_distance(travel_distance)
+        # Fix imprecision
+        self.update_heading()
         await trio.lowlevel.checkpoint()
 
     async def move_destination_time_ticks(
@@ -595,7 +671,7 @@ class DragEvent(NamedTuple):
 
     pos: tuple[int, int]
     rel: tuple[int, int]
-    buttons: dict[int, bool]
+    button: int
 
 
 class DragClickEventComponent(Component):
@@ -670,17 +746,20 @@ class DragClickEventComponent(Component):
         if not self.manager_exists:
             return
         async with trio.open_nursery() as nursery:
-            nursery.start_soon(
-                self.raise_event,
-                Event(
-                    "drag",
-                    DragEvent(
-                        event.data["pos"],
-                        event.data["rel"],
-                        self.pressed,
+            for button, pressed in self.pressed.items():
+                if not pressed:
+                    continue
+                nursery.start_soon(
+                    self.raise_event,
+                    Event(
+                        "drag",
+                        DragEvent(
+                            event.data["pos"],
+                            event.data["rel"],
+                            button,
+                        ),
                     ),
-                ),
-            )
+                )
 
 
 class GroupProcessor(AsyncStateMachine):
@@ -763,14 +842,14 @@ class GroupProcessor(AsyncStateMachine):
             del self.group_names[named]
         return None
 
-    def draw(self, screen: Surface) -> list[Rect]:
+    def draw(self, screen: Surface) -> list[Rect | FRect]:
         """Draw all groups."""
         rects = []
         for group in self.groups.values():
             rects.extend(group.draw(screen))
         return rects
 
-    def repaint_rect(self, screen_rect: Rect) -> None:
+    def repaint_rect(self, screen_rect: Rect | FRect) -> None:
         """Repaint rect for all groups."""
         for group in self.groups.values():
             group.repaint_rect(screen_rect)
@@ -785,7 +864,9 @@ class GroupProcessor(AsyncStateMachine):
         self.clear_groups()
 
 
-def convert_pygame_event(event: PygameEvent) -> Event[Any]:  # pragma: nocover
+def convert_pygame_event(
+    event: PygameEvent,
+) -> Event[dict[str, Any]]:  # pragma: nocover
     """Convert Pygame Event to Component Event."""
     # data = event.dict
     # data['type_int'] = event.type

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Final
 import trio
 from libcomponent.component import Component, ComponentManager, Event
 from pygame.locals import K_ESCAPE, KEYUP, QUIT, RESIZABLE, WINDOWRESIZED
-from pygame.rect import Rect
+from pygame.rect import FRect, Rect
 
 from azul import objects, sprite
 from azul.statemachine import AsyncState, AsyncStateMachine
@@ -272,7 +272,7 @@ class MrFloppy(sprite.Sprite):
 
     async def drag(self, event: Event[sprite.DragEvent]) -> None:
         """Move by relative from drag."""
-        if not event.data.buttons.get(1):
+        if event.data.button != 1:
             await trio.lowlevel.checkpoint()
             return
         self.location += event.data.rel
@@ -355,7 +355,9 @@ class AzulInitialize(AzulState):
 
 def save_crash_img() -> None:
     """Save the last frame before the game crashed."""
-    surface = pygame.display.get_surface().copy()
+    original_surface = pygame.display.get_surface()
+    assert original_surface is not None
+    surface = original_surface.copy()
     # strTime = '-'.join(time.asctime().split(' '))
     # filename = f'Crash_at_{strTime}.png'
     filename = "screenshot.png"
@@ -421,6 +423,7 @@ async def async_run() -> None:
             ),
         )
 
+        rects: list[Rect | FRect]
         if resized_window:
             screen.fill((0xFF, 0xFF, 0xFF))
             rects = [Rect((0, 0), tuple(SCREEN_SIZE))]

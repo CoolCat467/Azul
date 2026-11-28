@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-# Copyright (C) 2018-2024  CoolCat467
+# Copyright (C) 2018-2026  CoolCat467
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -57,7 +57,7 @@ from pygame.locals import (
     USEREVENT,
     WINDOWRESIZED,
 )
-from pygame.rect import Rect
+from pygame.rect import FRect, Rect
 from pygame.sprite import LayeredDirty
 
 from azul import database, element_list, objects, sprite
@@ -2082,7 +2082,7 @@ async def async_run() -> None:
     global SCREEN_SIZE
 
     # Set up the screen
-    screen = pygame.display.set_mode(SCREEN_SIZE, RESIZABLE, 16, vsync=VSYNC)
+    screen = pygame.display.set_mode(SCREEN_SIZE, RESIZABLE, vsync=VSYNC)
     pygame.display.set_caption(f"{__title__} v{__version__}")
     # pygame.display.set_icon(pygame.image.load('icon.png'))
     pygame.display.set_icon(get_tile_image(Tile.one, 32))
@@ -2151,6 +2151,7 @@ async def async_run() -> None:
                 ),
             )
 
+            rects: list[Rect | FRect]
             if resized_window:
                 resized_window = False
                 screen.fill((0xFF, 0xFF, 0xFF))
@@ -2173,7 +2174,9 @@ def run() -> None:
 
 def screenshot_last_frame() -> None:
     """Save the last frame before the game crashed."""
-    surface = pygame.display.get_surface().copy()
+    original_surf = pygame.display.get_surface()
+    assert original_surf is not None
+    surface = original_surf.copy()
     str_time = "_".join(time.asctime().split(" ")).replace(":", "_")
     filename = f"Crash_at_{str_time}.png"
 
